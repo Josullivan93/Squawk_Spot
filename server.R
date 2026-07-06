@@ -32,7 +32,7 @@ server <- function(input, output, session) {
   })
   
   # Handle restricting button press until audio plays
-  classification_btns <- c("btn_squawk", "btn_alarm", "btn_other", "btn_noise", "btn_unknown", "btn_next")
+  classification_btns <- c("btn_squawk", "btn_other", "btn_noise", "btn_unknown", "btn_next")
   #restrict
   observeEvent(data_storage$current_run, {
     for (btn in classification_btns) {
@@ -317,11 +317,7 @@ server <- function(input, output, session) {
   })
 
   observeEvent(list(input$btn_squawk, input$hotkey_1), { 
-    handle_classification(data_storage, "Squawk", temp_dir, here("Output"), save_copy = input$save_copy)
-    check_completion(data_storage, temp_dir, here("Output"))
-  })
-  observeEvent(list(input$btn_alarm, input$hotkey_2), { 
-    handle_classification(data_storage, "Alarm", temp_dir, here("Output"), save_copy = input$save_copy)
+    handle_classification(data_storage, "Sparrow", temp_dir, here("Output"), save_copy = input$save_copy)
     check_completion(data_storage, temp_dir, here("Output"))
   })
   observeEvent(list(input$btn_noise, input$hotkey_4), { 
