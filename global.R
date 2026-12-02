@@ -8,18 +8,15 @@ p_load(
   # Web & UI
   shiny, shinyjs, plotly,
   # Data Manipulation & Paths
-  dplyr, tidyr, lubridate, data.table, here, zoo, matrixStats,
+  dplyr, tidyr, lubridate, data.table, here, zoo, matrixStats, stringr,
   # Audio / Signal Processing
-  tuneR, seewave, signal,
-  # Utilities
-  zip
+  tuneR, seewave, signal
 )
 
-# Load your helper functions (Logic only, no heavy data yet)
+# Load helper functions
 source("helper.R")
 
-# Temp directory & resource path
-temp_dir <- here("Output", "tmp")
+# Output directory and mid-session resume state path
 output_dir <- here("Output")
-if (!dir.exists(temp_dir)) dir.create(temp_dir, recursive = TRUE)
-addResourcePath("temp_audio", temp_dir)
+if (!dir.exists(output_dir)) dir.create(output_dir, recursive = TRUE)
+session_state_path <- file.path(output_dir, "blind_session_state.rds")

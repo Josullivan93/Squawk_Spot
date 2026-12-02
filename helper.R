@@ -1,76 +1,74 @@
-# Helper Functions
+# helper.R
 
-# Preprocess Wav
-preprocess_wav <- function(path, # Full filepath of wav file
-                           pre_emph_coeff = NULL, # Pre-emphasis coefficient (0.9 to 1, e.g. 0.97)
-                           noise_reduction = "None", # Noise Reduction "none", "s", "ns"
-                           filter_type = "None", # "lowpass", "highpass", "bandpass", "none"
-                           cutoff_highpass = NULL, # Lower frequency cutoff (Hz) for highpass or bandpass
-                           cutoff_lowpass = NULL, # Upper frequency cutoff (Hz) for lowpass or bandpass
-                           filter_order = 4, # Butterworth filter order
-                           normalise = TRUE # Peak normalisation
-) {
-  # Match arguments
+# ==============================================================================
+# 1. Audio Preprocessing (Preserved from original app)
+# ==============================================================================
+preprocess_wav <- function(path,
+                           pre_emph_coeff = NULL,
+                           noise_reduction = "None",
+                           filter_type = "None",
+                           cutoff_highpass = NULL,
+                           cutoff_lowpass = NULL,
+                           filter_order = 4,
+                           normalise = TRUE) {
   noise_reduction <- match.arg(tolower(noise_reduction), c("none", "s", "ns"))
   filter_type <- match.arg(tolower(filter_type), c("none", "lowpass", "highpass", "bandpass"))
-
-  # Load wav from path
+  
   wav_obj <- readWave(path)
-
+  
   sample_rate <- wav_obj@samp.rate
   nyquist <- sample_rate / 2
   is_stereo <- wav_obj@stereo
-
+  
   # Type Conversion: Map integers (-32768:32767) to decimals (-1:1)
   wav_obj@left <- as.numeric(wav_obj@left) / 32768
   if (wav_obj@stereo) wav_obj@right <- as.numeric(wav_obj@right) / 32768
-  wav_obj@bit <- 32 # change wav metadata
+  wav_obj@bit <- 32
   wav_obj@pcm <- FALSE
-
+  
   # Remove DC component
   wav_obj@left <- wav_obj@left - mean(wav_obj@left, na.rm = TRUE)
   if (wav_obj@stereo) wav_obj@right <- wav_obj@right - mean(wav_obj@right, na.rm = TRUE)
-
-
+  
   # Apply Pre-emphasis
   if (!is.null(pre_emph_coeff)) {
-    b <- c(1, -pre_emph_coeff) # Filter Coefficients
-    a <- 1 # Denominator coefficient
-
+    b <- c(1, -pre_emph_coeff)
+    a <- 1
     wav_obj@left <- as.numeric(signal::filter(b, a, as.numeric(wav_obj@left)))
-
     if (is_stereo) {
       wav_obj@right <- as.numeric(signal::filter(b, a, as.numeric(wav_obj@right)))
     }
   }
-
+  
   # Apply Band filters
-
   if (filter_type != "none") {
     filter_coeffs <- NULL
-
+    
     if (filter_type == "lowpass") {
       if (is.null(cutoff_lowpass)) stop("cutoff_lowpass must be provided for lowpass filter.")
-      if (cutoff_lowpass <= 0 || cutoff_lowpass >= nyquist) stop("cutoff_lowpass must be between 0 and Nyquist frequency (", nyquist, " Hz).")
+      if (cutoff_lowpass <= 0 || cutoff_lowpass >= nyquist) {
+        stop("cutoff_lowpass must be between 0 and Nyquist frequency (", nyquist, " Hz).")
+      }
       Wn <- cutoff_lowpass / nyquist
       filter_coeffs <- butter(n = filter_order, W = Wn, type = "low")
     } else if (filter_type == "highpass") {
       if (is.null(cutoff_highpass)) stop("cutoff_highpass must be provided for highpass filter.")
-      if (cutoff_highpass <= 0 || cutoff_highpass >= nyquist) stop("cutoff_highpass must be between 0 and Nyquist frequency (", nyquist, " Hz).")
+      if (cutoff_highpass <= 0 || cutoff_highpass >= nyquist) {
+        stop("cutoff_highpass must be between 0 and Nyquist frequency (", nyquist, " Hz).")
+      }
       Wn <- cutoff_highpass / nyquist
       filter_coeffs <- butter(n = filter_order, W = Wn, type = "high")
     } else if (filter_type == "bandpass") {
-      if (is.null(cutoff_highpass) || is.null(cutoff_lowpass)) stop("cutoff_highpass and cutoff_lowpass must be provided for bandpass filter.")
+      if (is.null(cutoff_highpass) || is.null(cutoff_lowpass)) {
+        stop("cutoff_highpass and cutoff_lowpass must be provided for bandpass filter.")
+      }
       if (cutoff_highpass <= 0 || cutoff_lowpass <= 0 || cutoff_highpass >= cutoff_lowpass || cutoff_lowpass >= nyquist) {
         stop("Bandpass cutoffs must satisfy 0 < cutoff_highpass < cutoff_lowpass < Nyquist frequency (", nyquist, " Hz).")
       }
       Wn <- c(cutoff_highpass / nyquist, cutoff_lowpass / nyquist)
       filter_coeffs <- butter(n = filter_order, W = Wn, type = "pass")
-    } else {
-      stop("Invalid filter_type. Choose 'lowpass', 'highpass', 'bandpass', or 'none'.")
     }
-
-    # Apply filter
+    
     if (!is.null(filter_coeffs)) {
       wav_obj@left <- filtfilt(filter_coeffs, as.numeric(wav_obj@left))
       if (is_stereo) {
@@ -78,389 +76,304 @@ preprocess_wav <- function(path, # Full filepath of wav file
       }
     }
   }
-
-  # Apply Noise Reduction
-  # Requires confirmation that python is loaded and ready
-  if (noise_reduction != "none") {
-    # # Pass to python
-    # left_py <- r_to_py(wav_obj@left)
-    # sr_py <- r_to_py(wav_obj@samp.rate)
-    # 
-    # # set flag based on noise_reduction argument
-    # nr_flag <- ifelse(noise_reduction == "s", TRUE, FALSE)
-    # 
-    # wav_obj@left <- noise_reduce_channel(left_py, sr_py, nr_flag, nr)
-    # rm(left_py)
-    # 
-    # if (is_stereo) {
-    #   right_py <- r_to_py(wav_obj@right)
-    #   wav_obj@right <- noise_reduce_channel(right_py, sr_py, nr_flag, nr)
-    #   rm(right_py)
-    # }
-  }
-  if (normalise == TRUE) {
-    # Remove DC Offset (Center the wave at zero)
+  
+  if (isTRUE(normalise)) {
     wav_obj@left <- wav_obj@left - mean(wav_obj@left, na.rm = TRUE)
     if (wav_obj@stereo) {
       wav_obj@right <- wav_obj@right - mean(wav_obj@right, na.rm = TRUE)
     }
-
-    # Get the absolute maximum across all channels to maintain stereo balance
+    
     max_val <- max(abs(c(wav_obj@left, if (wav_obj@stereo) wav_obj@right else NULL)))
-
-    # Avoid division by zero for silent files
     if (max_val > 0) {
-      # Scaling to 0.9 (approx -1dB) to avoid clipping during any subsequent processing
       wav_obj@left <- (wav_obj@left / max_val) * 0.9
       if (wav_obj@stereo) {
         wav_obj@right <- (wav_obj@right / max_val) * 0.9
       }
     }
   }
-
-  # return processed wav
+  
   return(wav_obj)
 }
 
-# classify_and_move
-classify_and_move <- function(label, run_id, features_df = NULL,
-                              temp_dir = NULL, output_dir = NULL, save_copy = FALSE) {
-  if (missing(label) || missing(run_id)) stop("label and run_id are required.")
-  if (is.null(temp_dir) && is.null(features_df)) {
-    stop("Either 'features_df' (in-memory) or 'temp_dir' must be provided (features.csv lives in temp_dir).")
-  }
+# ==============================================================================
+# 2. Automatic Audio Root Detection, Path Resolution & Timestamp Parsing
+# ==============================================================================
 
-  # default temp_dir detection
-  if (is.null(temp_dir)) {
-    tentative <- file.path(here("Output", "tmp"))
-    if (file.exists(file.path(tentative, "features.csv"))) temp_dir <- tentative
-  }
-
-  # default output_dir = parent of temp_dir or here("Output")
-  if (is.null(output_dir)) {
-    if (!is.null(temp_dir)) {
-      output_dir <- normalizePath(dirname(temp_dir), winslash = "/", mustWork = FALSE)
-    } else {
-      output_dir <- here("Output")
-    }
-  } else {
-    if (!is.null(temp_dir) && normalizePath(output_dir, winslash = "/", mustWork = FALSE) == normalizePath(temp_dir, winslash = "/", mustWork = FALSE)) {
-      output_dir <- normalizePath(dirname(temp_dir), winslash = "/", mustWork = FALSE)
-      message("classify_and_move: output_dir equals temp_dir → writing classification folders to ", output_dir)
-    }
-  }
-
-  # load features if not provided
-  feat_path <- file.path(temp_dir, "features.csv")
-  if (is.null(features_df)) {
-    if (!file.exists(feat_path)) stop("features.csv not found in temp_dir: ", temp_dir)
-    features_df <- fread(feat_path)
-  } else {
-    if (!is.data.table(features_df)) {
-      features_df <- as.data.table(copy(features_df))
-    } else {
-      features_df <- copy(features_df)
-    }
-  }
-
-  # read runs table if present
-  runs_path <- file.path(temp_dir, "runs.csv")
-  runs_dt <- NULL
-  if (file.exists(runs_path)) {
-    runs_dt <- fread(runs_path)
-  }
-
-  # required columns
-  if (!"run_id" %in% names(features_df)) stop("features_df must contain 'run_id' column.")
-  if (!"filepath" %in% names(features_df) && is.null(runs_dt)) {
-    stop("features_df must contain 'filepath' or temp_dir must have runs.csv")
-  }
-
-  # --- Filter rows for the selected run_id only ---
-  run_id_int <- as.integer(run_id)
-  features_df[, run_id := as.integer(run_id)]
-  rows_to_move <- features_df[run_id == run_id_int, ]
-  if (nrow(rows_to_move) == 0) stop("No rows found for run_id = ", run_id_int)
-
-  # resolve clip file path
-  clip_path <- NULL
-  if (!is.null(runs_dt) && "run_id" %in% names(runs_dt)) {
-    runs_dt[, run_id := as.integer(run_id)]
-    candidate <- runs_dt[run_id == run_id_int, filepath]
-    if (length(candidate) >= 1 && file.exists(candidate[1])) clip_path <- normalizePath(candidate[1], winslash = "/", mustWork = FALSE)
-  }
-  if (is.null(clip_path)) {
-    cand <- unique(rows_to_move$filepath)
-    for (c in cand) {
-      if (file.exists(c)) {
-        clip_path <- normalizePath(c, winslash = "/", mustWork = FALSE)
-        break
-      }
-      c2 <- file.path(temp_dir, basename(c))
-      if (file.exists(c2)) {
-        clip_path <- normalizePath(c2, winslash = "/", mustWork = FALSE)
-        break
-      }
-    }
-  }
-
-  if (is.null(clip_path) || !file.exists(clip_path)) {
-    stop("Could not resolve clip file for run_id=", run_id_int)
-  }
-
-  if (startsWith(clip_path, output_dir) && !startsWith(clip_path, temp_dir)) {
-    message("File already classified. Skipping move.")
-    return(features_df)
-  }
-
-  # ensure output dirs exist
-  if (!dir.exists(output_dir)) dir.create(output_dir, recursive = TRUE)
-  label_dir <- file.path(output_dir, gsub(" ", "_", label))
-  if (!dir.exists(label_dir)) dir.create(label_dir, recursive = TRUE)
-
-  # --- destination file with collision safeguard ---
-  base_name <- tools::file_path_sans_ext(basename(clip_path))
-  ext <- tools::file_ext(clip_path)
-  safe_name <- paste0(base_name, "_run", run_id_int, ".", ext)
-  new_clip_path <- file.path(label_dir, safe_name)
-
-  # Save annotated copy before original is moved/deleted <<<
-  annotated_path <- NULL
-  is_skip <- (label == "Skipped")
-  if (save_copy && !is_skip) {
-    annotated_dir <- file.path(output_dir, "Annotated_Copies")
-    if (!dir.exists(annotated_dir)) dir.create(annotated_dir, recursive = TRUE)
-    
-    annotated_path <- file.path(annotated_dir, safe_name)
-    file.copy(clip_path, annotated_path, overwrite = TRUE)
+#' Auto-detect the audio root directory when master_features.csv is uploaded via fileInput().
+detect_audio_root <- function(master_dt, default_root = here::here("Output")) {
+  if (!"filepath" %in% names(master_dt) || nrow(master_dt) == 0) {
+    return(normalizePath(default_root, winslash = "/", mustWork = FALSE))
   }
   
-  # move or copy
-  moved <- FALSE
-  try(
-    {
-      moved <- file.rename(clip_path, new_clip_path)
-    },
-    silent = TRUE
-  )
-  if (!moved) {
-    copied <- file.copy(clip_path, new_clip_path, overwrite = TRUE)
-    if (!copied) stop("Failed to move or copy clip to ", new_clip_path)
-    unlink(clip_path)
-  }
-
-  # Assign label ONLY to this run’s rows
-  rows_to_move[, user_class := label]
-  rows_to_move[, filepath := new_clip_path]
-  
-  # Dont write if skipped
-  #is_skip <- (label == "Skipped")
-  
-  if(!is_skip){
-    # Append these rows to master_features.csv
-    master_csv <- file.path(output_dir, "master_features.csv")
-    if (file.exists(master_csv)) {
-      master_df <- fread(master_csv)
-      master_df <- rbind(master_df, rows_to_move, fill = TRUE)
-      fwrite(master_df, master_csv)
-    } else {
-      fwrite(rows_to_move, master_csv)
-    }
-
-    # Append to label-specific CSV
-    label_csv <- file.path(label_dir, paste0(gsub(" ", "_", label), ".csv"))
-    if (file.exists(label_csv)) {
-      lab_df <- fread(label_csv)
-      lab_df <- rbind(lab_df, rows_to_move, fill = TRUE)
-      fwrite(lab_df, label_csv)
-    } else {
-      fwrite(rows_to_move, label_csv)
-    }
-  } else {
-    
-    skip_log_csv <- file.path(output_dir, "skipped_features.csv")
-    if(file.exists(skip_log_csv)){
-      
-      skip_df <- fread(skip_log_csv)
-      skip_df <- rbind(skip_df, rows_to_move, fill = TRUE)
-      fwrite(skip_df, skip_log_csv)
-      
-    } else { 
-      fwrite(rows_to_move, skip_log_csv)
-      }
-    
+  sample_paths <- unique(na.omit(trimws(as.character(master_dt$filepath))))
+  sample_paths <- sample_paths[nzchar(sample_paths)]
+  if (length(sample_paths) == 0) {
+    return(normalizePath(default_root, winslash = "/", mustWork = FALSE))
   }
   
-  # Remove only this run from features_df and save back to tmp
-  remaining <- features_df[run_id != run_id_int | is.na(run_id), ]
-  fwrite(remaining, feat_path)
-
-  # Remove this run from runs.csv
-  if (!is.null(runs_dt)) {
-    runs_dt[, run_id := as.integer(run_id)]
-    remaining_runs <- runs_dt[run_id != run_id_int]
-    fwrite(remaining_runs, runs_path)
-  }
-
-  message(sprintf("run_id=%s labelled '%s' and clip moved to: %s", run_id_int, label, new_clip_path))
-
-  # Return a receipt of action taken
-  return(list(
-    remaining_features = remaining,
-    moved_features = rows_to_move,
-    old_path = clip_path,
-    new_path = new_clip_path,
-    annotated_path = annotated_path
+  first_clean <- gsub("\\\\", "/", sample_paths[1])
+  fname       <- basename(first_clean)
+  parent_dir  <- basename(dirname(first_clean))
+  recorded_root <- dirname(dirname(first_clean)) # e.g., ".../Output" from ".../Output/Squawk/clip.wav"
+  
+  candidate_roots <- unique(c(
+    default_root,
+    recorded_root,
+    here::here(),
+    dirname(here::here())
   ))
   
-}
-
-# Classification button
-classify_run <- function(features_df, runs_table, current_run_idx, label, temp_dir, output_dir, save_copy = FALSE) {
-  # Guard: check runs_table exists and run index is valid
-  if (is.null(runs_table) || current_run_idx > nrow(runs_table)) {
-    return(features_df)
-  }
-
-  req_row <- runs_table[current_run_idx, ]
-  current_run_id <- req_row$run_id
-
-  if (length(current_run_id) == 0) {
-    return(features_df)
-  }
-
-  # Call classify_and_move
-  updated_features <- classify_and_move(
-    label = label,
-    run_id = current_run_id,
-    features_df = features_df,
-    temp_dir = temp_dir,
-    output_dir = output_dir,
-    save_copy = save_copy
-  )
-
-  return(updated_features)
-}
-
-# Cleanup function
-ann_cleanup <- function(temp_dir = here("Output", "tmp"),
-                        output_dir = here("Output")) {
-  features_path <- file.path(temp_dir, "features.csv")
-  null_csv <- file.path(output_dir, "Null_Annotations.csv")
-
-  # Move or append remaining features
-  if (file.exists(features_path)) {
-    remaining_features <- fread(features_path)
-
-    if (file.exists(null_csv)) {
-      # Append to existing Null_Annotations.csv
-      existing_null <- fread(null_csv)
-      combined <- rbind(existing_null, remaining_features, fill = TRUE)
-      fwrite(combined, null_csv)
-    } else {
-      # First-time creation
-      fwrite(remaining_features, null_csv)
+  for (root in candidate_roots) {
+    if (!is.na(root) && nzchar(root) && dir.exists(root)) {
+      p_sub  <- if (!parent_dir %in% c(".", "/")) file.path(root, parent_dir, fname) else ""
+      p_flat <- file.path(root, fname)
+      if ((nzchar(p_sub) && file.exists(p_sub)) || file.exists(p_flat)) {
+        return(normalizePath(root, winslash = "/", mustWork = FALSE))
+      }
     }
-
-    # Remove features.csv from tmp
-    unlink(features_path)
   }
-
-  # Remove all WAV files in tmp
-  if (basename(temp_dir) != "tmp") stop("Cleanup aborted: temp_dir must point specifically to the 'tmp' folder.")
-  wav_files <- list.files(temp_dir, pattern = "\\.wav$", full.names = TRUE)
-  if (length(wav_files) > 0) unlink(wav_files)
-
-  # Optional: remove runs.csv
-  runs_path <- file.path(temp_dir, "runs.csv")
-  if (file.exists(runs_path)) unlink(runs_path)
-
-  message("Temporary folder cleaned and Null_Annotations updated.")
+  
+  normalizePath(default_root, winslash = "/", mustWork = FALSE)
 }
 
-# Helper function to avoid repeating the "unavailable" plot code
-show_unavailable_message <- function(chunk) {
-  plot_ly() %>%
-    layout(
-      xaxis = list(range = c(0, chunk$duration), title = "Time (s)"),
-      yaxis = list(title = "Frequency (kHz)", range = c(0, chunk$wave@samp.rate / 2000)),
-      annotations = list(
-        x = chunk$duration / 2, y = (chunk$wave@samp.rate / 2000) / 2,
-        text = "Spectrogram not available",
-        showarrow = FALSE, font = list(size = 16, color = "grey")
-      )
+#' Build a one-time filename -> full path lookup table under audio_root.
+index_master_wavs <- function(audio_root) {
+  if (is.null(audio_root) || !dir.exists(audio_root)) {
+    return(character(0))
+  }
+  wavs <- list.files(
+    path        = audio_root,
+    pattern     = "\\.wav$",
+    ignore.case = TRUE,
+    recursive   = TRUE,
+    full.names  = TRUE
+  )
+  if (length(wavs) == 0) return(character(0))
+  stats::setNames(normalizePath(wavs, winslash = "/", mustWork = FALSE), basename(wavs))
+}
+
+#' Resolve a clip's filepath relative to the audio root directory.
+resolve_clip_from_root <- function(raw_path, audio_root, wav_index = NULL) {
+  clean_raw  <- gsub("\\\\", "/", trimws(as.character(raw_path)))
+  audio_root <- normalizePath(trimws(as.character(audio_root)), winslash = "/", mustWork = FALSE)
+  
+  fname      <- basename(clean_raw)
+  parent_dir <- basename(dirname(clean_raw))
+  
+  candidates <- c(
+    # 1. Relative path directly beneath audio_root (e.g. "Squawk/clip.wav")
+    file.path(audio_root, sub("^\\./", "", clean_raw)),
+    # 2. Class subfolder + filename beneath audio_root (e.g. "<audio_root>/Squawk/clip_run1.wav")
+    if (!parent_dir %in% c(".", "/")) file.path(audio_root, parent_dir, fname) else NULL,
+    # 3. Flat file directly inside audio_root
+    file.path(audio_root, fname),
+    # 4. Pre-indexed recursive match anywhere inside audio_root
+    if (!is.null(wav_index) && fname %in% names(wav_index)) unname(wav_index[[fname]]) else NULL,
+    # 5. Original recorded path as-is
+    clean_raw
+  )
+  
+  for (cand in unique(candidates)) {
+    if (!is.na(cand) && nzchar(cand) && file.exists(cand)) {
+      return(normalizePath(cand, winslash = "/", mustWork = FALSE))
+    }
+  }
+  
+  if (!parent_dir %in% c(".", "/")) {
+    return(file.path(audio_root, parent_dir, fname))
+  }
+  file.path(audio_root, fname)
+}
+
+#' Extract clip_start and clip_end (in seconds) encoded in a pre-clipped filename.
+parse_clip_times <- function(filepath, custom_regex = NULL) {
+  stem <- tools::file_path_sans_ext(basename(filepath))
+  
+  patterns <- c(
+    if (!is.null(custom_regex) && nzchar(trimws(custom_regex))) trimws(custom_regex) else NULL,
+    "_([0-9]+(?:\\.[0-9]+)?)-([0-9]+(?:\\.[0-9]+)?)(?:_run[0-9]+)?$"
+  )
+  
+  for (pat in patterns) {
+    m <- stringr::str_match(stem, pat)
+    if (!is.na(m[1, 1]) && !is.na(m[1, 2]) && !is.na(m[1, 3])) {
+      c_start <- suppressWarnings(as.numeric(m[1, 2]))
+      c_end   <- suppressWarnings(as.numeric(m[1, 3]))
+      if (is.finite(c_start) && is.finite(c_end) && c_end > c_start) {
+        return(list(
+          clip_start = c_start,
+          clip_end   = c_end,
+          parse_ok   = TRUE
+        ))
+      }
+    }
+  }
+  
+  list(clip_start = NA_real_, clip_end = NA_real_, parse_ok = FALSE)
+}
+
+# ==============================================================================
+# 3. Subsampling & Blind Queue Builder
+# ==============================================================================
+
+#' Build a randomly subsampled, path-fixed, offset-corrected table from master_features.csv.
+prepare_blind_sample <- function(master_dt,
+                                 audio_root,
+                                 sample_mode = "percent",
+                                 sample_value = 10,
+                                 seed = 42,
+                                 group_by_event = TRUE,
+                                 custom_regex = NULL) {
+  dt <- as.data.table(copy(master_dt))
+  
+  required_cols <- c("filepath", "start_time", "end_time", "user_class")
+  missing_cols <- setdiff(required_cols, names(dt))
+  if (length(missing_cols) > 0) {
+    stop("Missing required columns in master_features.csv: ", paste(missing_cols, collapse = ", "))
+  }
+  
+  dt <- dt[!is.na(filepath) & nzchar(trimws(filepath)) & !is.na(user_class) & nzchar(trimws(user_class))]
+  if (nrow(dt) == 0) {
+    stop("No rows with valid 'filepath' and 'user_class' found in master_features.csv.")
+  }
+  
+  if (!"run_id" %in% names(dt)) dt[, run_id := .I]
+  if (!"file_id" %in% names(dt)) dt[, file_id := tools::file_path_sans_ext(basename(filepath))]
+  if (!"source_file" %in% names(dt)) dt[, source_file := NA_character_]
+  
+  # Group by (filepath, run_id) so multi-window calls merge from first window start
+  # to last window end without merging distinct run_id events in the same WAV file
+  if (isTRUE(group_by_event)) {
+    candidates <- dt[, .(
+      orig_start_time = min(as.numeric(start_time), na.rm = TRUE),
+      orig_end_time   = max(as.numeric(end_time), na.rm = TRUE),
+      old_annotation  = as.character(user_class[1]),
+      file_id         = as.character(file_id[1]),
+      source_file     = as.character(source_file[1]),
+      n_windows       = .N
+    ), by = .(filepath, run_id)]
+  } else {
+    candidates <- dt[, .(
+      filepath        = as.character(filepath),
+      run_id          = run_id,
+      orig_start_time = as.numeric(start_time),
+      orig_end_time   = as.numeric(end_time),
+      old_annotation  = as.character(user_class),
+      file_id         = as.character(file_id),
+      source_file     = as.character(source_file),
+      n_windows       = 1L
+    )]
+  }
+  
+  total_n <- nrow(candidates)
+  k <- if (identical(sample_mode, "percent")) {
+    max(1L, min(total_n, as.integer(round(total_n * (as.numeric(sample_value) / 100)))))
+  } else {
+    max(1L, min(total_n, as.integer(sample_value)))
+  }
+  
+  set.seed(as.integer(seed))
+  sampled <- candidates[sample(.N, size = k, replace = FALSE)]
+  sampled[, queue_idx := .I]
+  
+  wav_index <- index_master_wavs(audio_root)
+  
+  parsed_list <- lapply(seq_len(nrow(sampled)), function(i) {
+    resolved <- resolve_clip_from_root(
+      raw_path   = sampled$filepath[i],
+      audio_root = audio_root,
+      wav_index  = wav_index
     )
+    bounds <- parse_clip_times(resolved, custom_regex = custom_regex)
+    
+    clip_dur  <- if (bounds$parse_ok) (bounds$clip_end - bounds$clip_start) else NA_real_
+    raw_start <- if (bounds$parse_ok) (sampled$orig_start_time[i] - bounds$clip_start) else NA_real_
+    raw_end   <- if (bounds$parse_ok) (sampled$orig_end_time[i] - bounds$clip_start) else NA_real_
+    
+    in_bounds <- isTRUE(bounds$parse_ok) && (raw_end > 0) && (raw_start < clip_dur)
+    rel_start <- if (in_bounds) max(0, min(clip_dur, raw_start)) else NA_real_
+    rel_end   <- if (in_bounds) max(0, min(clip_dur, raw_end)) else NA_real_
+    
+    data.table(
+      resolved_path  = resolved,
+      file_exists    = file.exists(resolved),
+      clip_filename  = basename(resolved),
+      clip_start_sec = bounds$clip_start,
+      clip_end_sec   = bounds$clip_end,
+      parse_ok       = bounds$parse_ok,
+      rel_start_time = rel_start,
+      rel_end_time   = rel_end,
+      has_highlight  = in_bounds && (rel_end > rel_start)
+    )
+  })
+  
+  cbind(sampled, rbindlist(parsed_list))
 }
 
-# Helper to handle completion
-check_completion <- function(data_storage, temp_dir, output_dir) {
-  # 1. First, ensure there is actually data loaded
-  if (is.null(data_storage$runs_table)) {
-    return(FALSE)
-  }
+# ==============================================================================
+# 4. Plotly Highlight + Playhead Shape Builder
+# ==============================================================================
 
-  # --- Automatic cleanup if last run ---
-  if (data_storage$current_run > nrow(data_storage$runs_table)) {
-    ann_cleanup(temp_dir = temp_dir, output_dir = output_dir)
-    message("All runs classified — tmp folder cleaned automatically.")
-
-    shinyjs::hide("app_workspace")
-    shinyjs::show("completion_ui")
-    showNotification("Session Complete! All candidates reviewed.", type = "message")
-    return(TRUE)
+build_plot_shapes <- function(chunk, playhead = 0) {
+  shapes <- list()
+  
+  if (isTRUE(chunk$has_highlight)) {
+    shapes[[length(shapes) + 1]] <- list(
+      type      = "rect",
+      x0        = chunk$rel_start,
+      x1        = chunk$rel_end,
+      y0        = 0,
+      y1        = 1,
+      yref      = "paper",
+      fillcolor = "rgba(255, 193, 7, 0.25)",
+      line      = list(color = "#ff9800", width = 1.5, dash = "dash"),
+      layer     = "above"
+    )
   }
-  return(FALSE)
+  
+  ph <- max(0, min(chunk$duration, as.numeric(playhead)))
+  shapes[[length(shapes) + 1]] <- list(
+    type  = "line",
+    x0    = ph,
+    x1    = ph,
+    y0    = 0,
+    y1    = 1,
+    yref  = "paper",
+    line  = list(color = "red", width = 2),
+    layer = "above"
+  )
+  
+  shapes
 }
 
-# Function to handle annotation logic
-handle_classification <- function(data_storage, label_name, temp_dir, output_dir, save_copy = FALSE) {
+# ==============================================================================
+# 5. Atomic Validation CSV Writer
+# ==============================================================================
+
+record_blind_annotation <- function(row_dt, new_label, annotator_id, out_csv_path, file_ok = TRUE) {
+  dir.create(dirname(out_csv_path), recursive = TRUE, showWarnings = FALSE)
   
-  if (data_storage$current_run > length(data_storage$files_to_classify)) {
-    return(NULL) # Prevent out-of-bounds errors
-  }
-  
-  # Run the classification (which now returns history)
-  res <- classify_run(
-    features_df = data_storage$features,
-    runs_table = data_storage$runs_table,
-    current_run_idx = data_storage$current_run,
-    label = label_name,
-    temp_dir = temp_dir,
-    output_dir = output_dir,
-    save_copy = save_copy
+  out_row <- data.table(
+    clip_filename   = row_dt$clip_filename,
+    orig_filepath   = row_dt$filepath,
+    resolved_path   = row_dt$resolved_path,
+    file_id         = row_dt$file_id,
+    source_file     = row_dt$source_file,
+    run_id          = row_dt$run_id,
+    clip_start_sec  = row_dt$clip_start_sec,
+    clip_end_sec    = row_dt$clip_end_sec,
+    orig_start_time = row_dt$orig_start_time,
+    orig_end_time   = row_dt$orig_end_time,
+    rel_start_time  = row_dt$rel_start_time,
+    rel_end_time    = row_dt$rel_end_time,
+    old_annotation  = row_dt$old_annotation,
+    new_annotation  = as.character(new_label),
+    agreement       = identical(as.character(row_dt$old_annotation), as.character(new_label)),
+    audio_loaded    = isTRUE(file_ok),
+    annotator_id    = trimws(as.character(annotator_id)),
+    reviewed_at_utc = format(Sys.time(), "%Y-%m-%dT%H:%M:%SZ", tz = "UTC")
   )
   
-  # Update memory
-  data_storage$features <- res$remaining_features
-  
-  # Push the receipt onto the history stack
-  action_record <- list(
-    run_id = data_storage$runs_table$run_id[data_storage$current_run],
-    label = label_name,
-    old_path = res$old_path,
-    new_path = res$new_path,
-    annotated_path = res$annotated_path#,
-    #moved_features = res$moved_features
-  )
-  data_storage$history <- c(list(action_record), data_storage$history)
-  
-  if (length(data_storage$history) > 25) {
-    data_storage$history <- data_storage$history[1:25]
-  }
-  
-  # Advance the UI
-  data_storage$current_run <- data_storage$current_run + 1
-  
-  saveRDS(
-    list(runs = data_storage$runs_table,
-         feats = data_storage$features,
-         history = data_storage$history,
-         current = data_storage$current_run
-         ),
-    file.path(temp_dir, "app_state.rds")
-  )
-  
-  gc()
-  
-  return(TRUE)
+  data.table::fwrite(out_row, file = out_csv_path, append = file.exists(out_csv_path))
+  return(out_row)
 }

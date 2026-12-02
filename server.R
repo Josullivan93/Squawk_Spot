@@ -1,572 +1,504 @@
-# server.R: Contains the core logic of the Shiny application.
-options(shiny.maxRequestSize = 30 * 1024^2)
+# server.R
+options(shiny.maxRequestSize = 200 * 1024^2)
 
-# Server Definition
 server <- function(input, output, session) {
   
   observe({
-    withProgress(message = 'System Startup', value = 0, {
-      
-      # Step 1: Load R Libraries
-      incProgress(0.4, detail = "Loading Bioacoustic Toolkits...")
-      
-      # Step 3: Finalize
-      incProgress(0.2, detail = "Opening Workspace...")
-      Sys.sleep(0.5) # Brief pause so the user can see it's finished
-      
-      # HIDE loading screen, SHOW app
+    withProgress(message = "System Startup", value = 0, {
+      incProgress(0.5, detail = "Loading Bioacoustic Toolkits...")
+      incProgress(0.5, detail = "Opening Blind Validation Workspace...")
       shinyjs::hide("loading_page")
       shinyjs::show("app_workspace")
-      
-      showNotification("Engine Ready", type = "message", duration = 3)
     })
-  },  priority = 10)
+  }, priority = 10)
   
-  observe({
-    # Disable 'Previous' if we are at the very first run
-    if (is.null(data_storage$current_run) || data_storage$current_run <= 1) {
-      shinyjs::disable("btn_prev")
-    } else {
-      shinyjs::enable("btn_prev")
-    }
-  })
-  
-  # Handle restricting button press until audio plays
-  classification_btns <- c("btn_squawk", "btn_alarm", "btn_other", "btn_noise", "btn_unknown", "btn_next")
-  #restrict
-  observeEvent(data_storage$current_run, {
-    for (btn in classification_btns) {
-      shinyjs::disable(btn)
-    }
-  })
-  #enable
-  observeEvent(input$audio_finished, {
-    for (btn in classification_btns) {
-      shinyjs::enable(btn)
-    }
-    showNotification("Audio reviewed. Buttons enabled.", type = "message", duration = 2)
-  })
-  
-  # reactiveValues object for storing data
+  # Server-side reactive storage (old_annotation is NEVER sent to UI outputs)
   data_storage <- reactiveValues(
-    features = NULL,
-    current_run = 1,
-    files_to_classify = NULL,
-    full_wave_object = NULL,
-    runs_table = NULL,
-    history = list()
+    master_dt     = NULL,
+    sample_table  = NULL,
+    current_idx   = 1L,
+    completed_dt  = data.table(),
+    output_csv    = NULL
   )
-
-  # Reactive value for the playhead time
+  
   playhead_time <- reactiveVal(0)
-
-  # Reactive to store current start/end time of run
-  current_run_times <- reactive({
-    req(data_storage$runs_table, data_storage$current_run)
-
-    run_idx <- data_storage$current_run
-
-    if (run_idx > nrow(data_storage$runs_table)) {
-      return(NULL)
-    }
-
-    list(
-      start = data_storage$runs_table$start_time[run_idx],
-      end   = data_storage$runs_table$end_time[run_idx]
+  is_submitting <- reactiveVal(FALSE)
+  classification_btns <- c("btn_squawk", "btn_alarm", "btn_other", "btn_noise", "btn_unknown")
+  
+  # 1. Standard fileInput Upload + Automatic Audio Root Detection
+  observeEvent(input$master_file, {
+    req(input$master_file)
+    dt <- tryCatch(
+      data.table::fread(input$master_file$datapath),
+      error = function(e) {
+        showNotification(paste("Error reading CSV:", e$message), type = "error")
+        NULL
+      }
+    )
+    req(dt)
+    
+    detected_root <- detect_audio_root(dt, default_root = output_dir)
+    data_storage$master_dt <- dt
+    updateTextInput(session, "audio_root_dir", value = detected_root)
+    
+    showNotification(
+      sprintf("Loaded master_features.csv (%d rows). Audio root set to: %s", nrow(dt), detected_root),
+      type = "message", duration = 5
     )
   })
-
-  # Combined Reactive: chunk info + audio data
-  current_chunk_full <- reactive({
-    req(data_storage$files_to_classify, data_storage$current_run)
-    run_idx <- data_storage$current_run
-
-    # Ensure index is valid before proceeding
-    req(run_idx > 0, run_idx <= length(data_storage$files_to_classify))
-
-    chunk_path <- data_storage$files_to_classify[run_idx]
-    actual_path <- if (file.exists(chunk_path)) chunk_path else here(chunk_path)
-    if (!file.exists(actual_path)) {
-      return(NULL)
+  
+  # Dynamic subsample control (Percentage vs Fixed Count)
+  output$sample_size_ui <- renderUI({
+    max_n <- if (!is.null(data_storage$master_dt)) nrow(data_storage$master_dt) else 100L
+    if (identical(input$sample_mode, "percent")) {
+      sliderInput("sample_value", "Sample Percentage (%)", min = 1, max = 100, value = 10, step = 1)
+    } else {
+      numericInput("sample_value", sprintf("Number of Candidates (max %d)", max_n),
+                   value = min(25L, max_n), min = 1L, max = max_n, step = 1L)
     }
-
-    # Read WAV
-    chunk_wave <- preprocess_wav(actual_path, normalise = TRUE)
-    duration <- seewave::duration(chunk_wave)
-
-    # Get sample rate
-    sample_rate <- chunk_wave@samp.rate
-
-    # Waveform (oscillo)
-    n_samples <- length(chunk_wave@left)
-    target_points <- 5000
-    step_size <-  max(1, floor(n_samples / target_points))
-    downsampled_vector <- chunk_wave@left[seq(1, n_samples, by = step_size)]
-    f_new = sample_rate/step_size
-    osc_data <- seewave::oscillo(downsampled_vector, f = f_new, plot = FALSE)
-    #osc_data <- seewave::oscillo(chunk_wave@left, f = sample_rate, plot = FALSE)
-    time_vector <- seq(0, duration, length.out = nrow(osc_data))
-
-    # Spectrogram
-    spec_data <- seewave::spectro(chunk_wave@left,
-      f = sample_rate,
-      plot = FALSE, osc = FALSE
+  })
+  
+  # 2. Draw Blind Sample & Start Session
+  observeEvent(input$start_sample_btn, {
+    req(data_storage$master_dt, input$sample_value)
+    
+    shinyjs::show("loading_overlay")
+    on.exit(shinyjs::hide("loading_overlay"))
+    
+    root_dir <- trimws(input$audio_root_dir)
+    if (!nzchar(root_dir)) root_dir <- output_dir
+    
+    sampled <- tryCatch({
+      prepare_blind_sample(
+        master_dt      = data_storage$master_dt,
+        audio_root     = root_dir,
+        sample_mode    = input$sample_mode,
+        sample_value   = input$sample_value,
+        seed           = input$random_seed,
+        group_by_event = isTRUE(input$group_by_event),
+        custom_regex   = input$custom_regex
+      )
+    }, error = function(e) {
+      showNotification(e$message, type = "error", duration = 8)
+      NULL
+    })
+    
+    req(sampled)
+    
+    safe_id <- gsub("[^[:alnum:]]", "_", trimws(input$annotator_id))
+    if (!nzchar(safe_id)) safe_id <- "blind_reviewer"
+    ts <- format(Sys.time(), "%Y%m%d_%H%M%S")
+    out_csv <- file.path(root_dir, sprintf("blind_validation_%s_%s.csv", safe_id, ts))
+    
+    data_storage$sample_table <- sampled
+    data_storage$current_idx  <- 1L
+    data_storage$completed_dt <- data.table()
+    data_storage$output_csv   <- out_csv
+    
+    # Save session state for mid-session resume
+    saveRDS(
+      list(
+        sample_table = sampled,
+        output_csv   = out_csv,
+        annotator_id = trimws(input$annotator_id)
+      ),
+      session_state_path
     )
     
-    max_khz_to_keep <- 15
-    freq_idx <- which(spec_data$freq <= max_khz_to_keep)
-    spec_data$freq <- spec_data$freq[freq_idx]
-    spec_data$amp <- spec_data$amp[freq_idx, ]
+    missing_n  <- sum(!sampled$file_exists)
+    unparsed_n <- sum(!sampled$parse_ok)
+    if (missing_n > 0) {
+      showNotification(
+        sprintf("Warning: %d of %d sampled clips were not found under %s.", missing_n, nrow(sampled), root_dir),
+        type = "warning", duration = 8
+      )
+    }
+    if (unparsed_n > 0) {
+      showNotification(
+        sprintf("Note: Could not parse clip timestamps from %d filename(s); highlight overlay omitted for those clips.", unparsed_n),
+        type = "warning", duration = 8
+      )
+    }
     
-    target_time_bins <- 1000
-    step_t <- max(1, floor(length(spec_data$time) / target_time_bins))
-    time_idx <- seq(1, length(spec_data$time), by = step_t)
+    shinyjs::hide("pre_process_sidebar")
+    shinyjs::show("post_process_sidebar")
+    shinyjs::hide("main_placeholder")
+    shinyjs::show("main_ui")
+  })
+  
+  # 3. Mid-Session Resume Logic
+  observeEvent(input$resume_btn, {
+    req(file.exists(session_state_path))
+    state <- readRDS(session_state_path)
+    
+    sampled <- as.data.table(state$sample_table)
+    out_csv <- state$output_csv
+    completed <- if (!is.null(out_csv) && file.exists(out_csv)) {
+      data.table::fread(out_csv)
+    } else {
+      data.table()
+    }
+    
+    # Determine next unreviewed queue index by matching (orig_filepath, run_id)
+    next_idx <- 1L
+    if (nrow(completed) > 0 && all(c("orig_filepath", "run_id") %in% names(completed))) {
+      done_keys <- paste0(completed$orig_filepath, "::", completed$run_id)
+      all_keys  <- paste0(sampled$filepath, "::", sampled$run_id)
+      unreviewed <- which(!all_keys %in% done_keys)
+      next_idx <- if (length(unreviewed) > 0) min(unreviewed) else (nrow(sampled) + 1L)
+    }
+    
+    if (next_idx > nrow(sampled)) {
+      unlink(session_state_path)
+      removeModal()
+      showNotification("Previous session was already completed.", type = "message")
+      return()
+    }
+    
+    if (!is.null(state$annotator_id)) {
+      updateTextInput(session, "annotator_id", value = state$annotator_id)
+    }
+    
+    data_storage$sample_table <- sampled
+    data_storage$completed_dt <- completed
+    data_storage$output_csv   <- out_csv
+    data_storage$current_idx  <- next_idx
+    
+    shinyjs::hide("pre_process_sidebar")
+    shinyjs::show("post_process_sidebar")
+    shinyjs::hide("main_placeholder")
+    shinyjs::show("main_ui")
+    
+    removeModal()
+    showNotification(
+      sprintf("Resumed blind session at clip %d of %d (%d already saved).",
+              next_idx, nrow(sampled), nrow(completed)),
+      type = "message", duration = 5
+    )
+  })
+  
+  # 4. Current Clip Signal + Safe Error Catching + Offset-Corrected Highlight
+  current_chunk_full <- reactive({
+    req(data_storage$sample_table, data_storage$current_idx)
+    idx <- data_storage$current_idx
+    req(idx >= 1L, idx <= nrow(data_storage$sample_table))
+    
+    row <- data_storage$sample_table[idx]
+    if (!isTRUE(row$file_exists)) {
+      return(list(
+        missing       = TRUE,
+        error_msg     = paste("Pre-clipped audio file not found:", row$resolved_path),
+        clip_filename = row$clip_filename
+      ))
+    }
+    
+    chunk_wave <- tryCatch(
+      preprocess_wav(row$resolved_path, normalise = TRUE),
+      error = function(e) e
+    )
+    
+    if (inherits(chunk_wave, "error")) {
+      return(list(
+        missing       = TRUE,
+        error_msg     = paste("Corrupt or unreadable WAV file:", row$clip_filename, "-", chunk_wave$message),
+        clip_filename = row$clip_filename
+      ))
+    }
+    
+    duration    <- seewave::duration(chunk_wave)
+    sample_rate <- chunk_wave@samp.rate
+    
+    n_samples <- length(chunk_wave@left)
+    step_size <- max(1L, floor(n_samples / 5000L))
+    downsampled_vector <- chunk_wave@left[seq(1L, n_samples, by = step_size)]
+    osc_data    <- seewave::oscillo(downsampled_vector, f = sample_rate / step_size, plot = FALSE)
+    time_vector <- seq(0, duration, length.out = nrow(osc_data))
+    
+    spec_data <- seewave::spectro(chunk_wave@left, f = sample_rate, plot = FALSE, osc = FALSE)
+    freq_idx <- which(spec_data$freq <= 15)
+    spec_data$freq <- spec_data$freq[freq_idx]
+    spec_data$amp  <- spec_data$amp[freq_idx, , drop = FALSE]
+    
+    step_t <- max(1L, floor(length(spec_data$time) / 1000L))
+    time_idx <- seq(1L, length(spec_data$time), by = step_t)
     spec_data$time <- spec_data$time[time_idx]
-    spec_data$amp <- spec_data$amp[,time_idx]
-
-    times <- current_run_times()
-
+    spec_data$amp  <- spec_data$amp[, time_idx, drop = FALSE]
+    
     rm(chunk_wave)
     
+    has_hl <- isTRUE(row$has_highlight) && (row$rel_start_time < duration)
+    rel_s  <- if (has_hl) max(0, row$rel_start_time) else NA_real_
+    rel_e  <- if (has_hl) min(duration, row$rel_end_time) else NA_real_
+    
     list(
-      chunk_path  = chunk_path,
-      chunk_start = 0,
-      highlight   = NULL,
-      duration    = duration,
-      osc_data    = osc_data,
-      time_vector = time_vector,
-      spec_data   = spec_data
+      missing       = FALSE,
+      queue_idx     = idx,
+      clip_filename = row$clip_filename,
+      resolved_path = row$resolved_path,
+      duration      = duration,
+      osc_data      = osc_data,
+      time_vector   = time_vector,
+      spec_data     = spec_data,
+      has_highlight = has_hl && (rel_e > rel_s),
+      rel_start     = rel_s,
+      rel_end       = rel_e
     )
   })
-
-  # DEFINE PLOT OUTPUTS
-
-  output$waveform_plot <- renderPlotly({
-    req(current_chunk_full())
+  
+  # 5. Button Gating (Unlocks automatically on missing/corrupt files; hotkeys always active)
+  observe({
+    req(data_storage$sample_table, data_storage$current_idx)
+    idx <- data_storage$current_idx
+    req(idx >= 1L, idx <= nrow(data_storage$sample_table))
+    
+    playhead_time(0)
     chunk <- current_chunk_full()
-
-    y_range_wave <- range(chunk$osc_data[, 1], na.rm = TRUE)
-    if (any(!is.finite(y_range_wave))) y_range_wave <- c(-1, 1)
-
-    plot_ly(x = chunk$time_vector, y = chunk$osc_data, type = "scatter", mode = "lines", hoverinfo = "x+y", name = "Waveform") |>
+    
+    if (!isTRUE(input$require_full_play) || isTRUE(chunk$missing)) {
+      for (btn in classification_btns) shinyjs::enable(btn)
+    } else {
+      for (btn in classification_btns) shinyjs::disable(btn)
+    }
+  })
+  
+  observeEvent(input$audio_finished, {
+    for (btn in classification_btns) shinyjs::enable(btn)
+    showNotification("Audio finished. Classification buttons enabled.", type = "message", duration = 2)
+  })
+  
+  # 6. Waveform & Spectrogram Plots (Offset-Corrected Highlight + Playhead)
+  output$waveform_plot <- renderPlotly({
+    chunk <- current_chunk_full()
+    req(chunk, !isTRUE(chunk$missing))
+    
+    y_range <- range(chunk$osc_data[, 1], na.rm = TRUE)
+    if (any(!is.finite(y_range))) y_range <- c(-1, 1)
+    
+    plot_ly(x = chunk$time_vector, y = chunk$osc_data[, 1], type = "scatter",
+            mode = "lines", hoverinfo = "x+y", name = "Waveform") |>
       layout(
-        xaxis = list(range = c(0, chunk$duration), fixedrange = TRUE, title = "Time (s)"),
-        yaxis = list(range = y_range_wave, fixedrange = TRUE, title = "Amplitude")
+        xaxis  = list(range = c(0, chunk$duration), fixedrange = TRUE, title = "Clip Time (s)"),
+        yaxis  = list(range = y_range, fixedrange = TRUE, title = "Amplitude"),
+        shapes = build_plot_shapes(chunk, playhead = 0)
       )
   })
-
+  
   output$spectrogram_plot <- renderPlotly({
-    req(current_chunk_full())
     chunk <- current_chunk_full()
-
+    req(chunk, !isTRUE(chunk$missing))
+    
     amp_db <- chunk$spec_data$amp
     finite_vals <- amp_db[is.finite(amp_db)]
-    min_db <- if (length(finite_vals) > 0) min(finite_vals, na.rm = TRUE) else -100 # Safe default
+    min_db <- if (length(finite_vals) > 0) min(finite_vals, na.rm = TRUE) else -100
     amp_db[!is.finite(amp_db)] <- min_db
-
-    plot_ly(z = amp_db, x = chunk$spec_data$time, y = chunk$spec_data$freq, type = "heatmap", colors = "inferno", hoverinfo = "x+y+z", showscale = FALSE) |>
+    
+    plot_ly(z = amp_db, x = chunk$spec_data$time, y = chunk$spec_data$freq,
+            type = "heatmap", colors = "inferno", hoverinfo = "x+y+z", showscale = FALSE) |>
       layout(
-        xaxis = list(range = c(0, chunk$duration), fixedrange = TRUE, title = "Time (s)"),
-        yaxis = list(range = c(0, 13), title = "Frequency (kHz)")
+        xaxis  = list(range = c(0, chunk$duration), fixedrange = TRUE, title = "Clip Time (s)"),
+        yaxis  = list(range = c(0, 13), title = "Frequency (kHz)"),
+        shapes = build_plot_shapes(chunk, playhead = 0)
       )
   })
-
-  # Update only playhead (fast)
+  
   observeEvent(playhead_time(), {
-    req(current_chunk_full()) # Ensure chunk data exists before updating
     chunk <- current_chunk_full()
-
-    shapes <- list()
-
-    ph <- max(0, min(chunk$duration, as.numeric(playhead_time())))
-    shapes[[length(shapes) + 1]] <- list(
-      type = "line", x0 = ph, x1 = ph, y0 = 0, y1 = 1, yref = "paper",
-      line = list(color = "red", width = 2)
-    )
-
+    req(chunk, !isTRUE(chunk$missing))
+    
+    shapes <- build_plot_shapes(chunk, playhead = playhead_time())
     plotlyProxy("waveform_plot", session) |> plotlyProxyInvoke("relayout", list(shapes = shapes))
     plotlyProxy("spectrogram_plot", session) |> plotlyProxyInvoke("relayout", list(shapes = shapes))
   })
-
-  # Update progress bar
-  observeEvent(data_storage$current_run, {
-    req(data_storage$files_to_classify)
-    
-    total <- length(data_storage$files_to_classify)
-    if (total > 0) {
-      progress <- ((data_storage$current_run - 1) / total) * 100
   
-      # Use shinyjs to update the style of the progress bar
-      shinyjs::runjs(paste0(
-        "document.getElementById('progress_bar').style.width = '", progress, "%';"
+  # 7. HTML5 Audio Player
+  output$audio_player <- renderUI({
+    chunk <- current_chunk_full()
+    req(chunk)
+    
+    if (isTRUE(chunk$missing)) {
+      return(div(
+        class = "alert alert-danger",
+        tags$strong("Audio Unavailable: "), chunk$error_msg,
+        tags$br(),
+        tags$small("Buttons have been unlocked so you can log this item (e.g., 5: Unknown / Unsure) and continue.")
       ))
     }
-  })
-
-  # UI Update Logic
-  observeEvent(input$upload_file, {
-    shinyjs::hide("main_ui")
-    temp_dir <- here("Output", "tmp")
-    if (!dir.exists(temp_dir)) dir.create(temp_dir, recursive = TRUE)
-  })
-
-  # File Processing and Chunking
-  observeEvent(input$process_btn, {
-    req(input$upload_file)
-
-    shinyjs::show("loading_overlay")
-    on.exit(shinyjs::hide("loading_overlay"))
-
-    temp_dir <- here("Output", "tmp")
-    files <- input$upload_file
     
-    all_runs <- list()
-    all_feats <- list()
+    shiny::addResourcePath("active_clip_dir", dirname(chunk$resolved_path))
+    audio_src <- paste0("active_clip_dir/", utils::URLencode(chunk$clip_filename, reserved = TRUE),
+                        "?q=", chunk$queue_idx)
     
-    withProgress(message = "Preparing Files...", value = 0, {
-      for (i in seq_len(nrow(files))) {
-        incProgress(1 / nrow(files), detail = paste("Registering:", files$name[i]))
-        
-        # 1. Create unique name & Move file to tmp folder so it's ready for the audio player
-        unique_name <- paste0("idx", i, "_", files$name[i])
-        dest_path <- file.path(temp_dir, unique_name)
-        
-        file.copy(files$datapath[i], dest_path, overwrite = TRUE)
-        
-        # 2. Get duration for metadata
-        w <- readWave(dest_path, header = TRUE)
-        dur <- w$samples / w$sample.rate
-        
-        # 3. Create a dummy 'run' (the whole file)
-        run_id <- i
-        all_runs[[i]] <- data.table(
-          run_id = run_id,
-          start_time = 0,
-          end_time = dur,
-          filepath = dest_path
-        )
-        
-        # 4. Create dummy 'features' so the classification/history logic doesn't break
-        all_feats[[i]] <- data.table(
-          run_id = run_id,
-          file_id = tools::file_path_sans_ext(unique_name),
-          filepath = dest_path,
-          user_class = as.character(NA)
-        )
-      }
-    })
-    
-    # Update Reactive Storage
-    data_storage$runs_table <- rbindlist(all_runs)
-    data_storage$features <- rbindlist(all_feats)
-    data_storage$files_to_classify <- data_storage$runs_table$filepath
-    data_storage$current_run <- 1
-    
-    # Save state for resume functionality
-    fwrite(data_storage$runs_table, file.path(temp_dir, "runs.csv"))
-    fwrite(data_storage$features, file.path(temp_dir, "features.csv"))
-    saveRDS(list(runs = data_storage$runs_table, feats = data_storage$features), 
-            file.path(temp_dir, "app_state.rds"))
-    
-    # UI Transitions
-    shinyjs::hide("pre_process_sidebar")
-    shinyjs::show("post_process_sidebar")
-    shinyjs::hide("main_placeholder")
-    shinyjs::show("main_ui")
-  })
-  
-  # Resume previous session
-  observeEvent(input$resume_btn, {
-    req(temp_dir)
-
-    addResourcePath("temp_audio", temp_dir)
-
-    feat_path <- file.path(temp_dir, "features.csv")
-    runs_path <- file.path(temp_dir, "runs.csv")
-    state_path <- file.path(temp_dir, "app_state.rds")
-
-    # Check if the session files actually exist
-    if (!file.exists(feat_path) || !file.exists(runs_path)) {
-      showNotification("No active session found to resume.", type = "error")
-      return()
-    }
-
-    if (file.exists(state_path)) {
-      state <- readRDS(state_path)
-      data_storage$features <- state$feats
-      data_storage$runs_table <- state$runs
-      data_storage$history <- state$history      # RESTORES metadata history
-      data_storage$current_run <- state$current   # RESTORES exact position
-    } else {
-      # Fallback: Load from CSVs and reset index if RDS is missing[cite: 1]
-      data_storage$features <- fread(feat_path)
-      data_storage$runs_table <- fread(runs_path)
-      data_storage$current_run <- 1 
-    }
-    
-    data_storage$files_to_classify <- data_storage$runs_table$filepath
-
-    # 4. Flip the UI switches
-    shinyjs::hide("pre_process_sidebar")
-    shinyjs::hide("main_placeholder")
-    shinyjs::show("post_process_sidebar")
-    shinyjs::show("main_ui")
-
-    removeModal()
-    showNotification(paste("Resumed session with", nrow(data_storage$runs_table), "remaining candidates."), type = "message")
-  })
-
-  observeEvent(list(input$btn_squawk, input$hotkey_1), { 
-    handle_classification(data_storage, "Squawk", temp_dir, here("Output"), save_copy = input$save_copy)
-    check_completion(data_storage, temp_dir, here("Output"))
-  })
-  observeEvent(list(input$btn_alarm, input$hotkey_2), { 
-    handle_classification(data_storage, "Alarm", temp_dir, here("Output"), save_copy = input$save_copy)
-    check_completion(data_storage, temp_dir, here("Output"))
-  })
-  observeEvent(list(input$btn_noise, input$hotkey_4), { 
-    handle_classification(data_storage, "Noise", temp_dir, here("Output"), save_copy = input$save_copy)
-    check_completion(data_storage, temp_dir, here("Output"))
-  })
-  observeEvent(list(input$btn_unknown, input$hotkey_5), { 
-    handle_classification(data_storage, "Unknown", temp_dir, here("Output"), save_copy = input$save_copy)
-    check_completion(data_storage, temp_dir, here("Output"))
-  })
-  observeEvent(list(input$btn_other, input$hotkey_3), { 
-    handle_classification(data_storage, "Other Vocalisation", temp_dir, here("Output"), save_copy = input$save_copy)
-    check_completion(data_storage, temp_dir, here("Output"))
-  })
-  
-  observeEvent(input$btn_next, { 
-    handle_classification(data_storage, "Skipped", temp_dir, here("Output"))
-    check_completion(data_storage, temp_dir, here("Output")) 
-    })
-
-  observeEvent(input$btn_prev, {
-    req(length(data_storage$history) > 0)
-    
-    # 1. Pop the last action off the stack
-    last_action <- data_storage$history[[1]]
-    data_storage$history <- data_storage$history[-1]
-    
-    master_csv <- here("Output", "master_features.csv")
-    
-    # 2. Physically move the file back to the 'tmp' folder
-    if (file.exists(last_action$new_path)) {
-      success <- file.rename(last_action$new_path, last_action$old_path)
-      if(!success) {
-        showNotification("Undo failed: File is locked by another program.", type = "error")
-        return()
-      }
-    }
-    
-    # Clean up the annotated copy if it exists
-    if (!is.null(last_action$annotated_path) && file.exists(last_action$annotated_path)) {
-      file.remove(last_action$annotated_path)
-    }
-    
-    # 3. Clean up the Output CSVs (if it wasn't a skip)
-    if (last_action$label != "Skipped") {
-      # Remove from Master
-      master_csv <- here("Output", "master_features.csv")
-      if (file.exists(master_csv)) {
-        m_df <- fread(master_csv)
-        restored_features <- m_df[run_id == last_action$run_id]
-        m_df <- m_df[run_id != last_action$run_id] # Purge the bad run
-        fwrite(m_df, master_csv)
-      }
-      # Remove from Label Specific CSV
-      label_csv <- here("Output", gsub(" ", "_", last_action$label), paste0(gsub(" ", "_", last_action$label), ".csv"))
-      if (file.exists(label_csv)) {
-        l_df <- fread(label_csv)
-        l_df <- l_df[run_id != last_action$run_id]
-        fwrite(l_df, label_csv)
-      }
-    }
-    
-    # 4. Reconstruct the features (Undo the label and filepath overwrites)
-    if (last_action$label == "Skipped") {
-      skip_csv <- here("Output", "skipped_features.csv")
-      if (file.exists(skip_csv)) {
-        s_df <- fread(skip_csv)
-        restored_features <- s_df[run_id == last_action$run_id]
-        # Remove from skip log
-        fwrite(s_df[run_id != last_action$run_id], skip_csv)
-      }
-    }
-    
-    restored_features <- copy(restored_features)
-    restored_features[, user_class := NA] 
-    restored_features[, filepath := last_action$old_path]
-    
-    # 5. Restore data to memory and disk in 'tmp'
-    data_storage$features <- rbind(data_storage$features, restored_features, fill = TRUE)
-    
-    feat_path <- file.path(temp_dir, "features.csv")
-    if (file.exists(feat_path)) {
-      fwrite(rbind(fread(feat_path), restored_features, fill = TRUE), feat_path)
-    }
-    
-    # Restore the runs.csv row (We can grab this right from memory!)
-    runs_path <- file.path(temp_dir, "runs.csv")
-    run_row <- data_storage$runs_table[run_id == last_action$run_id]
-    if (file.exists(runs_path)) {
-      fwrite(rbind(fread(runs_path), run_row, fill = TRUE), runs_path)
-    }
-    
-    # 6. Decrement the UI
-    data_storage$current_run <- max(1, data_storage$current_run - 1)
-    
-    # Save State
-    saveRDS(
-      list(runs = data_storage$runs_table, 
-           feats = data_storage$features,
-           history = data_storage$history,
-           current = data_storage$current_run
-           ),
-      file.path(temp_dir, "app_state.rds")
+    audio_tag <- tags$audio(
+      id       = "audio_element",
+      src      = audio_src,
+      type     = "audio/wav",
+      autoplay = TRUE,
+      controls = TRUE
     )
     
-    showNotification(paste("Undid classification for Run", last_action$run_id), type = "warning")
-    gc()
-    })
-
-  # Restart button
+    js_script <- tags$script(HTML("
+      var audio_player = document.getElementById('audio_element');
+      if (window.updateTimer) clearInterval(window.updateTimer);
+      if (audio_player) {
+        const updatePlayhead = () => {
+          Shiny.setInputValue('current_time', audio_player.currentTime, {priority: 'event'});
+        };
+        const startTimer = () => {
+          if (!window.updateTimer) window.updateTimer = setInterval(updatePlayhead, 50);
+        };
+        const stopTimer = () => {
+          if (window.updateTimer) { clearInterval(window.updateTimer); window.updateTimer = null; }
+        };
+        audio_player.addEventListener('play', startTimer);
+        audio_player.addEventListener('playing', startTimer);
+        audio_player.addEventListener('pause', stopTimer);
+        audio_player.addEventListener('ended', () => {
+          stopTimer();
+          Shiny.setInputValue('audio_finished', Math.random(), {priority: 'event'});
+        });
+      }
+    "))
+    
+    tagList(audio_tag, js_script)
+  })
+  
+  observeEvent(input$current_time, {
+    playhead_time(input$current_time)
+  })
+  
+  # 8. Single-Pass Forward-Only Annotation Commit (Hotkeys 1-5 bypass playback gate)
+  submit_blind_label <- function(new_label) {
+    if (isTRUE(is_submitting())) return()
+    req(data_storage$sample_table, data_storage$current_idx)
+    idx <- data_storage$current_idx
+    if (idx > nrow(data_storage$sample_table)) return()
+    
+    is_submitting(TRUE)
+    on.exit(is_submitting(FALSE), add = TRUE)
+    
+    row_dt  <- data_storage$sample_table[idx]
+    chunk   <- current_chunk_full()
+    file_ok <- !isTRUE(chunk$missing)
+    
+    logged <- tryCatch(
+      record_blind_annotation(
+        row_dt       = row_dt,
+        new_label    = new_label,
+        annotator_id = input$annotator_id,
+        out_csv_path = data_storage$output_csv,
+        file_ok      = file_ok
+      ),
+      error = function(e) {
+        showNotification(paste("Failed to write CSV:", e$message), type = "error")
+        NULL
+      }
+    )
+    req(logged)
+    
+    data_storage$completed_dt <- rbind(data_storage$completed_dt, logged)
+    data_storage$current_idx  <- idx + 1L
+    
+    if (data_storage$current_idx > nrow(data_storage$sample_table)) {
+      if (file.exists(session_state_path)) unlink(session_state_path)
+      shinyjs::hide("app_workspace")
+      shinyjs::show("completion_ui")
+      showNotification("Blind validation complete! Output CSV saved.", type = "message")
+    }
+  }
+  
+  observeEvent(list(input$btn_squawk, input$hotkey_1), { submit_blind_label("Squawk") }, ignoreInit = TRUE)
+  observeEvent(list(input$btn_alarm, input$hotkey_2),  { submit_blind_label("Alarm") }, ignoreInit = TRUE)
+  observeEvent(list(input$btn_other, input$hotkey_3),  { submit_blind_label("Other Vocalisation") }, ignoreInit = TRUE)
+  observeEvent(list(input$btn_noise, input$hotkey_4),  { submit_blind_label("Noise") }, ignoreInit = TRUE)
+  observeEvent(list(input$btn_unknown, input$hotkey_5),{ submit_blind_label("Unknown") }, ignoreInit = TRUE)
+  
+  # Progress Bar & Clip Banner
+  observeEvent(data_storage$current_idx, {
+    req(data_storage$sample_table)
+    total <- nrow(data_storage$sample_table)
+    if (total > 0) {
+      pct <- min(100, ((data_storage$current_idx - 1L) / total) * 100)
+      shinyjs::runjs(sprintf("document.getElementById('progress_bar').style.width = '%s%%';", pct))
+    }
+  })
+  
+  output$file_info <- renderText({
+    req(data_storage$sample_table, data_storage$current_idx)
+    total <- nrow(data_storage$sample_table)
+    idx   <- data_storage$current_idx
+    req(idx <= total)
+    row <- data_storage$sample_table[idx]
+    
+    offset_str <- if (isTRUE(row$has_highlight)) {
+      sprintf(" | Highlight: %.2fs - %.2fs", row$rel_start_time, row$rel_end_time)
+    } else {
+      " | Highlight: unparsed/out-of-bounds"
+    }
+    
+    sprintf("Clip %d of %d: %s%s", idx, total, row$clip_filename, offset_str)
+  })
+  
+  output$output_path_display <- renderText({
+    req(data_storage$output_csv)
+    data_storage$output_csv
+  })
+  
+  download_csv_handler <- downloadHandler(
+    filename = function() {
+      if (!is.null(data_storage$output_csv)) basename(data_storage$output_csv) else "blind_validation.csv"
+    },
+    content = function(file) {
+      if (!is.null(data_storage$output_csv) && file.exists(data_storage$output_csv)) {
+        file.copy(data_storage$output_csv, file)
+      } else {
+        data.table::fwrite(data_storage$completed_dt, file)
+      }
+    }
+  )
+  
+  output$download_csv_sidebar  <- download_csv_handler
+  output$download_csv_complete <- download_csv_handler
+  
   observeEvent(input$restart_app, {
+    if (file.exists(session_state_path)) unlink(session_state_path)
     shinyjs::hide("completion_ui")
     shinyjs::hide("main_ui")
     shinyjs::hide("post_process_sidebar")
     shinyjs::show("pre_process_sidebar")
     shinyjs::show("main_placeholder")
     shinyjs::show("app_workspace")
-    shinyjs::reset("upload_file")
-    # Reset data storage
-    data_storage$features <- NULL
-    data_storage$current_run <- 1
-    data_storage$files_to_classify <- NULL
-    data_storage$runs_table <- NULL
+    
+    data_storage$sample_table <- NULL
+    data_storage$current_idx  <- 1L
+    data_storage$completed_dt <- data.table()
   })
   
-  # Zip and end button
-  observeEvent(input$btn_prep_zip, {
-    showModal(modalDialog(
-      title = "Finalize & Archive Session",
-      footer = tagList(
-        modalButton("Cancel"),
-        actionButton("btn_final_zip", "Confirm & Zip", class = "btn-success")
-      ),
-      p("Please enter your initials or an identifier. This will be added as a prefix to your output ZIP file."),
-      textInput("user_id", "Identifier:", placeholder = "e.g., JO"),
-      helpText("The app will close automatically after the ZIP is created.")
-    ))
-  })
-  
-  # 2. The actual zipping logic (triggered from inside the Modal)
-  observeEvent(input$btn_final_zip, {
-    req(input$user_id)
-    
-    user_prefix <- trimws(input$user_id)
-    if (user_prefix == "") {
-      showNotification("Identifier cannot be empty.", type = "error")
-      return()
-    }
-    
-    # Remove the modal so it doesn't hang
-    removeModal()
-    
-    # Sanitize filename and create timestamp
-    safe_prefix <- gsub("[^[:alnum:]]", "_", user_prefix)
-    timestamp <- format(Sys.time(), "%Y%m%d_%H%M")
-    zip_filename <- paste0(safe_prefix, "_WoofWatch_", timestamp, ".zip")
-    
-    withProgress(message = 'Creating Archive...', value = 0.5, {
-      tryCatch({
-        # Zip the Output folder
-        zip::zipr(zipfile = zip_filename, 
-                  files = here("Output"))
-        
-        showNotification(paste("Success! Created:", zip_filename), type = "message")
-        
-        # Wait and Close
-        Sys.sleep(2)
-        stopApp()
-        
-      }, error = function(e) {
-        showNotification(paste("Zipping failed:", e$message), type = "error")
-      })
-    })
-  })
-
-  # Audio Player UI
-  output$audio_player <- renderUI({
-    req(current_chunk_full())
-    chunk <- current_chunk_full()
-
-    audio_tag <- tags$audio(
-      id = "audio_element",
-      src = file.path("temp_audio", basename(chunk$chunk_path)),
-      type = "audio/wav",
-      autoplay = TRUE,
-      controls = TRUE
-    )
-    # JS for frequent time updates
-    js_script <- tags$script(HTML("
-      var audio_player = document.getElementById('audio_element');
-      if (window.updateTimer) clearInterval(window.updateTimer);
-      if (audio_player) {
-        const updatePlayhead = () => { Shiny.setInputValue('current_time', audio_player.currentTime, {priority: 'event'}); };
-        const startTimer = () => { if (!window.updateTimer) window.updateTimer = setInterval(updatePlayhead, 50); };
-        const stopTimer = () => { if (window.updateTimer) { clearInterval(window.updateTimer); window.updateTimer = null; } };
-        audio_player.addEventListener('play', startTimer);
-        audio_player.addEventListener('playing', startTimer);
-        audio_player.addEventListener('pause', stopTimer);
-        audio_player.addEventListener('ended', () => {
-        stopTimer();
-        Shiny.setInputValue('audio_finished', Math.random(), {priority: 'event'});
-        });
-      }
-    "))
-    tagList(audio_tag, js_script)
-  })
-
-  observeEvent(input$current_time, {
-    playhead_time(input$current_time)
-  })
-
-  output$debug_state <- renderPrint({
-    list(
-      current_run_idx = data_storage$current_run,
-      total_runs_in_table = if (!is.null(data_storage$runs_table)) nrow(data_storage$runs_table) else 0,
-      files_to_classify_count = length(data_storage$files_to_classify),
-      active_temp_files = list.files(temp_dir)
-    )
-  })
-
-
-  # File info + progress
-  output$file_info <- renderText({
-    req(data_storage$files_to_classify, data_storage$current_run)
-    total_runs <- length(data_storage$files_to_classify)
-    current_run_idx <- data_storage$current_run
-    req(current_run_idx <= total_runs) # Ensure run index is valid
-    current_file_name <- basename(here(data_storage$files_to_classify[current_run_idx]))
-    paste0("Run ", current_run_idx, " of ", total_runs, ": ", current_file_name)
-  })
-
-  # Check for existing session on app launch
+  # Detect interrupted blind validation session on startup
   isolate({
-    if (file.exists(file.path(temp_dir, "runs.csv")) && nrow(fread(file.path(temp_dir, "runs.csv"))) > 0) {
-      showModal(modalDialog(
-        title = "Interrupted Session Detected",
-        "It looks like the last session wasn't finished. Would you like to resume classifying the remaining clips?",
-        footer = tagList(
-          actionButton("resume_btn", "Yes, Resume", class = "btn-success"),
-          modalButton("No, Start Fresh")
-        )
-      ))
+    if (file.exists(session_state_path)) {
+      st <- tryCatch(readRDS(session_state_path), error = function(e) NULL)
+      if (!is.null(st) && !is.null(st$sample_table) && nrow(st$sample_table) > 0) {
+        done_n <- if (!is.null(st$output_csv) && file.exists(st$output_csv)) {
+          nrow(data.table::fread(st$output_csv))
+        } else {
+          0L
+        }
+        rem_n <- nrow(st$sample_table) - done_n
+        if (rem_n > 0) {
+          showModal(modalDialog(
+            title = "Interrupted Blind Validation Session Detected",
+            sprintf("An unfinished session with %d of %d clips remaining was found. Would you like to resume?",
+                    rem_n, nrow(st$sample_table)),
+            footer = tagList(
+              actionButton("resume_btn", "Yes, Resume", class = "btn-success"),
+              modalButton("No, Start Fresh")
+            )
+          ))
+        }
+      }
     }
   })
-
+  
   session$onSessionEnded(function() {
     stopApp()
   })
