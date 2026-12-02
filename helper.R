@@ -96,45 +96,8 @@ preprocess_wav <- function(path,
 }
 
 # ==============================================================================
-# 2. Automatic Audio Root Detection, Path Resolution & Timestamp Parsing
+# 2. Root-Relative Path Resolution & Filename Timestamp Parsing
 # ==============================================================================
-
-#' Auto-detect the audio root directory when master_features.csv is uploaded via fileInput().
-detect_audio_root <- function(master_dt, default_root = here::here("Output")) {
-  if (!"filepath" %in% names(master_dt) || nrow(master_dt) == 0) {
-    return(normalizePath(default_root, winslash = "/", mustWork = FALSE))
-  }
-  
-  sample_paths <- unique(na.omit(trimws(as.character(master_dt$filepath))))
-  sample_paths <- sample_paths[nzchar(sample_paths)]
-  if (length(sample_paths) == 0) {
-    return(normalizePath(default_root, winslash = "/", mustWork = FALSE))
-  }
-  
-  first_clean <- gsub("\\\\", "/", sample_paths[1])
-  fname       <- basename(first_clean)
-  parent_dir  <- basename(dirname(first_clean))
-  recorded_root <- dirname(dirname(first_clean)) # e.g., ".../Output" from ".../Output/Squawk/clip.wav"
-  
-  candidate_roots <- unique(c(
-    default_root,
-    recorded_root,
-    here::here(),
-    dirname(here::here())
-  ))
-  
-  for (root in candidate_roots) {
-    if (!is.na(root) && nzchar(root) && dir.exists(root)) {
-      p_sub  <- if (!parent_dir %in% c(".", "/")) file.path(root, parent_dir, fname) else ""
-      p_flat <- file.path(root, fname)
-      if ((nzchar(p_sub) && file.exists(p_sub)) || file.exists(p_flat)) {
-        return(normalizePath(root, winslash = "/", mustWork = FALSE))
-      }
-    }
-  }
-  
-  normalizePath(default_root, winslash = "/", mustWork = FALSE)
-}
 
 #' Build a one-time filename -> full path lookup table under audio_root.
 index_master_wavs <- function(audio_root) {
@@ -152,24 +115,35 @@ index_master_wavs <- function(audio_root) {
   stats::setNames(normalizePath(wavs, winslash = "/", mustWork = FALSE), basename(wavs))
 }
 
-#' Resolve a clip's filepath relative to the audio root directory.
+#' Generate all trailing subpath suffixes of a path (deepest to shallowest),
+#' stripping Windows drive letters and normalizing slashes for Windows/macOS portability.
+get_path_suffixes <- function(clean_path) {
+  parts <- strsplit(clean_path, "/", fixed = TRUE)[[1]]
+  parts <- parts[nzchar(parts) & !grepl("^[A-Za-z]:$", parts)]
+  if (length(parts) == 0) return(character(0))
+  
+  vapply(seq_along(parts), function(i) {
+    paste(parts[i:length(parts)], collapse = "/")
+  }, character(1))
+}
+
+#' Resolve a clip's filepath at any subfolder depth beneath the directory containing master_features.csv.
 resolve_clip_from_root <- function(raw_path, audio_root, wav_index = NULL) {
   clean_raw  <- gsub("\\\\", "/", trimws(as.character(raw_path)))
   audio_root <- normalizePath(trimws(as.character(audio_root)), winslash = "/", mustWork = FALSE)
-  
   fname      <- basename(clean_raw)
-  parent_dir <- basename(dirname(clean_raw))
+  
+  suffixes <- get_path_suffixes(clean_raw)
+  suffix_candidates <- if (length(suffixes) > 0) file.path(audio_root, suffixes) else character(0)
   
   candidates <- c(
-    # 1. Relative path directly beneath audio_root (e.g. "Squawk/clip.wav")
+    # 1. Explicit relative path directly beneath audio_root
     file.path(audio_root, sub("^\\./", "", clean_raw)),
-    # 2. Class subfolder + filename beneath audio_root (e.g. "<audio_root>/Squawk/clip_run1.wav")
-    if (!parent_dir %in% c(".", "/")) file.path(audio_root, parent_dir, fname) else NULL,
-    # 3. Flat file directly inside audio_root
-    file.path(audio_root, fname),
-    # 4. Pre-indexed recursive match anywhere inside audio_root
+    # 2. Trailing subpath suffixes from deepest nested folder down to <class>/<file> and <file>
+    suffix_candidates,
+    # 3. Pre-indexed recursive filename match anywhere inside audio_root
     if (!is.null(wav_index) && fname %in% names(wav_index)) unname(wav_index[[fname]]) else NULL,
-    # 5. Original recorded path as-is
+    # 4. Original recorded path as-is
     clean_raw
   )
   
@@ -179,13 +153,14 @@ resolve_clip_from_root <- function(raw_path, audio_root, wav_index = NULL) {
     }
   }
   
+  parent_dir <- basename(dirname(clean_raw))
   if (!parent_dir %in% c(".", "/")) {
     return(file.path(audio_root, parent_dir, fname))
   }
   file.path(audio_root, fname)
 }
 
-#' Extract clip_start and clip_end (in seconds) encoded in a pre-clipped filename.
+#' Extract clip_start and clip_end (in decimal seconds) encoded in a pre-clipped filename.
 parse_clip_times <- function(filepath, custom_regex = NULL) {
   stem <- tools::file_path_sans_ext(basename(filepath))
   

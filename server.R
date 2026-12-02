@@ -25,26 +25,58 @@ server <- function(input, output, session) {
   is_submitting <- reactiveVal(FALSE)
   classification_btns <- c("btn_squawk", "btn_alarm", "btn_other", "btn_noise", "btn_unknown")
   
-  # 1. Standard fileInput Upload + Automatic Audio Root Detection
-  observeEvent(input$master_file, {
-    req(input$master_file)
+  # Helper to load master_features.csv and lock root_dir to its parent directory
+  load_master_csv <- function(csv_path) {
+    csv_path <- normalizePath(gsub("\\\\", "/", trimws(csv_path)), winslash = "/", mustWork = FALSE)
+    if (!nzchar(csv_path) || !file.exists(csv_path)) {
+      showNotification(paste("File not found:", csv_path), type = "error")
+      return(FALSE)
+    }
+    
     dt <- tryCatch(
-      data.table::fread(input$master_file$datapath),
+      data.table::fread(csv_path),
       error = function(e) {
         showNotification(paste("Error reading CSV:", e$message), type = "error")
         NULL
       }
     )
-    req(dt)
+    if (is.null(dt)) return(FALSE)
     
-    detected_root <- detect_audio_root(dt, default_root = output_dir)
+    root_dir <- dirname(csv_path)
     data_storage$master_dt <- dt
-    updateTextInput(session, "audio_root_dir", value = detected_root)
+    updateTextInput(session, "audio_root_dir", value = root_dir)
     
     showNotification(
-      sprintf("Loaded master_features.csv (%d rows). Audio root set to: %s", nrow(dt), detected_root),
+      sprintf("Loaded %s (%d rows). Root set to: %s", basename(csv_path), nrow(dt), root_dir),
       type = "message", duration = 5
     )
+    TRUE
+  }
+  
+  # 1. Cross-Platform Native File Picker (Windows & macOS)
+  observeEvent(input$choose_master_btn, {
+    csv_path <- tryCatch({
+      if (requireNamespace("rstudioapi", quietly = TRUE) && rstudioapi::isAvailable()) {
+        rstudioapi::selectFile(
+          caption = "Select master_features.csv",
+          filter  = "CSV Files (*.csv)"
+        )
+      } else if (interactive()) {
+        file.choose()
+      } else {
+        NULL
+      }
+    }, error = function(e) NULL)
+    
+    if (is.null(csv_path) || !nzchar(csv_path)) {
+      showNotification(
+        "File dialog cancelled or unavailable in terminal mode—paste the path directly into Root Folder.",
+        type = "warning", duration = 5
+      )
+      return()
+    }
+    
+    load_master_csv(csv_path)
   })
   
   # Dynamic subsample control (Percentage vs Fixed Count)
@@ -60,13 +92,34 @@ server <- function(input, output, session) {
   
   # 2. Draw Blind Sample & Start Session
   observeEvent(input$start_sample_btn, {
-    req(data_storage$master_dt, input$sample_value)
+    req(input$sample_value)
+    
+    raw_dir <- gsub("\\\\", "/", trimws(input$audio_root_dir))
+    
+    # Allow pasting either the full CSV path or the root folder directly into audio_root_dir
+    if (nzchar(raw_dir) && grepl("\\.csv$", raw_dir, ignore.case = TRUE) && file.exists(raw_dir)) {
+      if (!load_master_csv(raw_dir)) return()
+      raw_dir <- dirname(normalizePath(raw_dir, winslash = "/", mustWork = FALSE))
+    } else if (is.null(data_storage$master_dt) && nzchar(raw_dir) && dir.exists(raw_dir)) {
+      candidate_csv <- file.path(raw_dir, "master_features.csv")
+      if (file.exists(candidate_csv)) {
+        if (!load_master_csv(candidate_csv)) return()
+      }
+    }
+    
+    if (is.null(data_storage$master_dt)) {
+      showNotification("Please select master_features.csv first.", type = "error", duration = 5)
+      return()
+    }
     
     shinyjs::show("loading_overlay")
     on.exit(shinyjs::hide("loading_overlay"))
     
-    root_dir <- trimws(input$audio_root_dir)
-    if (!nzchar(root_dir)) root_dir <- output_dir
+    root_dir <- if (nzchar(raw_dir)) {
+      normalizePath(raw_dir, winslash = "/", mustWork = FALSE)
+    } else {
+      output_dir
+    }
     
     sampled <- tryCatch({
       prepare_blind_sample(

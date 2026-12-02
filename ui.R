@@ -58,15 +58,22 @@ ui <- fluidPage(
       id = "app_workspace",
       sidebarLayout(
         sidebarPanel(
-          # SECTION 1: Standard master_features.csv Upload & Subsampling
+          # SECTION 1: master_features.csv Selection & Subsampling
           div(
             id = "pre_process_sidebar",
             h4("Step 1: Load & Subsample"),
-            fileInput("master_file", "Choose master_features.csv", accept = c(".csv")),
+            actionButton(
+              "choose_master_btn",
+              "Select master_features.csv",
+              class = "btn-default btn-block",
+              icon  = icon("folder-open")
+            ),
+            br(),
             textInput(
               "audio_root_dir",
-              "Audio Root Folder (auto-detected on upload)",
-              value = here::here("Output")
+              "Root Folder (auto-set from master_features.csv)",
+              value       = "",
+              placeholder = "Auto-filled on select, or paste CSV/folder path"
             ),
             
             textInput("annotator_id", "Reviewer Initials / ID", placeholder = "e.g., JO", value = "JO"),
@@ -121,7 +128,7 @@ ui <- fluidPage(
             id = "main_placeholder",
             wellPanel(
               h3("Blind Validation Setup"),
-              p("Select your master_features.csv on the left. The app automatically detects the root folder containing your pre-clipped audio files."),
+              p("Select your master_features.csv on the left. The app automatically uses its folder as the root directory to locate your pre-clipped audio files."),
               p("Prior labels (user_class) are withheld during review, and highlight windows are offset-corrected using the start/end timestamps encoded in each pre-clipped filename.")
             )
           ),
